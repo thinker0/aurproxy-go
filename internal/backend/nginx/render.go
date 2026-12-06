@@ -10,6 +10,7 @@ import (
 	"sync"
 	"text/template"
 
+	gonjaexec "github.com/nikolalohinski/gonja/v2/exec"
 	"github.com/thinker0/aurproxy-go/internal/config"
 )
 
@@ -60,8 +61,9 @@ type StreamView struct {
 }
 
 type cachedTemplate struct {
-	tmpl *template.Template
-	hash [sha256.Size]byte
+	goTmpl    *template.Template
+	jinjaTmpl *gonjaexec.Template
+	hash      [sha256.Size]byte
 }
 
 // Renderer compiles, caches, and executes Go text/template Nginx templates.
@@ -91,27 +93,31 @@ func (r *Renderer) ValidateTemplate(templatePath string) error {
 }
 
 // Render renders templatePath (using embedded template for "" or legacy DefaultTemplatePath).
+// Supports both Go text/template and Jinja2 (via gonja/v2) external template files.
 func (r *Renderer) Render(templatePath string, data TemplateData) (string, error) {
-	tmpl, err := r.getTemplate(templatePath)
+	entry, err := r.getTemplate(templatePath)
 	if err != nil {
 		return "", err
 	}
+	if entry.jinjaTmpl != nil {
+		return executeJinjaTemplate(entry.jinjaTmpl, data)
+	}
 	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, data); err != nil {
+	if err := entry.goTmpl.Execute(&buf, data); err != nil {
 		return "", fmt.Errorf("failed to execute nginx template: %w", err)
 	}
 	return buf.String(), nil
 }
 
-func (r *Renderer) getTemplate(templatePath string) (*template.Template, error) {
+func (r *Renderer) getTemplate(templatePath string) (cachedTemplate, error) {
 	switch templatePath {
 	case "", DefaultTemplatePath, AltDefaultTemplatePath:
-		return r.embedded, nil
+		return cachedTemplate{goTmpl: r.embedded}, nil
 	}
 
 	raw, err := os.ReadFile(templatePath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read template %q: %w", templatePath, err)
+		return cachedTemplate{}, fmt.Errorf("failed to read template %q: %w", templatePath, err)
 	}
 	sum := sha256.Sum256(raw)
 
@@ -119,21 +125,36 @@ func (r *Renderer) getTemplate(templatePath string) (*template.Template, error) 
 	entry, ok := r.cache[templatePath]
 	r.mu.RUnlock()
 	if ok && entry.hash == sum {
-		return entry.tmpl, nil
+		return entry, nil
 	}
 
 	body := string(raw)
-	parsed, err := parseTemplate(templatePath, body)
-	if err != nil {
-		if looksLikeJinjaTemplate(body) {
-			return nil, fmt.Errorf("failed to parse template %q (appears to be a Jinja2 template; aurproxy-go requires Go text/template syntax or omit template_file to use the built-in template): %w", templatePath, err)
+	var compiled cachedTemplate
+	compiled.hash = sum
+
+	if !looksLikeGoTemplate(body) && looksLikeJinjaTemplate(body) {
+		jt, jErr := parseJinjaTemplate(body)
+		if jErr != nil {
+			return cachedTemplate{}, fmt.Errorf("failed to parse Jinja2 template %q: %w", templatePath, jErr)
 		}
-		return nil, fmt.Errorf("failed to parse template %q: %w", templatePath, err)
+		compiled.jinjaTmpl = jt
+	} else {
+		gt, gErr := parseTemplate(templatePath, body)
+		if gErr == nil {
+			compiled.goTmpl = gt
+		} else {
+			jt, jErr := parseJinjaTemplate(body)
+			if jErr != nil {
+				return cachedTemplate{}, fmt.Errorf("failed to parse template %q (Go template error: %v; Jinja2 error: %v)", templatePath, gErr, jErr)
+			}
+			compiled.jinjaTmpl = jt
+		}
 	}
+
 	r.mu.Lock()
-	r.cache[templatePath] = cachedTemplate{tmpl: parsed, hash: sum}
+	r.cache[templatePath] = compiled
 	r.mu.Unlock()
-	return parsed, nil
+	return compiled, nil
 }
 
 func parseTemplate(name, body string) (*template.Template, error) {
@@ -229,8 +250,21 @@ func normalizeOAuth2Prefix(val any) string {
 	}
 }
 
+func looksLikeGoTemplate(body string) bool {
+	return strings.Contains(body, ".Context") ||
+		strings.Contains(body, ".HTTPServers") ||
+		strings.Contains(body, ".StreamServers") ||
+		strings.Contains(body, "{{/*") ||
+		strings.Contains(body, "{{- /*")
+}
+
 func looksLikeJinjaTemplate(body string) bool {
-	return strings.Contains(body, "{%") || strings.Contains(body, "{{ context.") || strings.Contains(body, "{{context.")
+	return strings.Contains(body, "{%") ||
+		strings.Contains(body, "{#") ||
+		strings.Contains(body, "{{ context.") ||
+		strings.Contains(body, "{{context.") ||
+		strings.Contains(body, "{{ http_servers") ||
+		strings.Contains(body, "{{ stream_servers")
 }
 
 func isEmptyValue(v any) bool {

@@ -307,19 +307,22 @@ func TestTemplateSSLECDHCurveAndProxyPassPath(t *testing.T) {
 	}
 }
 
-func TestJinja2TemplateGivesClearDiagnostic(t *testing.T) {
+func TestJinja2TemplateRendersViaGonja(t *testing.T) {
 	dir := t.TempDir()
 	jinjaPath := filepath.Join(dir, "legacy.template")
-	if err := os.WriteFile(jinjaPath, []byte("worker_processes {{ context.worker_processes }};\n{% if true %}{% endif %}\n"), 0o644); err != nil {
+	if err := os.WriteFile(jinjaPath, []byte("worker_processes {{ context.worker_processes or 4 }};\n{% if true %}events {}\n{% endif %}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	r, err := NewRenderer()
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = r.ValidateTemplate(jinjaPath)
-	if err == nil || !strings.Contains(err.Error(), "Jinja2") {
-		t.Fatalf("expected clear Jinja2 diagnostic error, got %v", err)
+	out, err := r.Render(jinjaPath, TemplateData{Context: map[string]any{}})
+	if err != nil {
+		t.Fatalf("expected Jinja2 template to render via gonja/v2, got %v", err)
+	}
+	if !strings.Contains(out, "worker_processes 4;") || !strings.Contains(out, "events {}") {
+		t.Fatalf("unexpected Jinja2 output:\n%s", out)
 	}
 }
 

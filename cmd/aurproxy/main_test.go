@@ -147,19 +147,43 @@ func TestCLIOAuth2SetupAndJinja2Diagnostic(t *testing.T) {
 		}
 	}
 
-	// Passing a legacy Jinja2 template must fail with a clear Jinja2 diagnostic.
+	// Passing a legacy Jinja2 template must render cleanly via gonja/v2.
 	jinjaPath := filepath.Join(dir, "legacy.template")
-	if err := os.WriteFile(jinjaPath, []byte("worker_processes {{ context.worker_processes }};\n{% if context.enabled %}\nevents {}\n{% endif %}\n"), 0o644); err != nil {
+	if err := os.WriteFile(jinjaPath, []byte("worker_processes {{ context.worker_processes or 4 }};\n{% if context.enabled %}\nevents {}\n{% endif %}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	jinjaOut := filepath.Join(dir, "jinja_generated.conf")
 	jinjaCfgPath := filepath.Join(dir, "jinja.json")
-	jinjaCfg := strings.Replace(cfgJSON, `"servers":`, `"template_file": "`+jinjaPath+`", "servers":`, 1)
+	jinjaCfg := `{
+		"configuration_file": "` + jinjaOut + `",
+		"template_file": "` + jinjaPath + `",
+		"context": {"worker_processes": 12, "enabled": true},
+		"servers": [{
+			"hosts": ["app.example.test"],
+			"ports": [8080],
+			"routes": [{
+				"locations": ["/protected/"],
+				"sources": [{
+					"source_class": "static",
+					"name": "synthetic",
+					"host": "127.0.0.1",
+					"port": 18080
+				}]
+			}]
+		}]
+	}`
 	if err := os.WriteFile(jinjaCfgPath, []byte(jinjaCfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err = execute([]string{"run", "--setup", "--config", "file://" + jinjaCfgPath}, slog.Default())
-	if err == nil || !strings.Contains(err.Error(), "Jinja2") {
-		t.Fatalf("expected Jinja2 diagnostic error, got %v", err)
+	if err := execute([]string{"run", "--setup", "--config", "file://" + jinjaCfgPath}, slog.Default()); err != nil {
+		t.Fatalf("run --setup with Jinja2 template failed: %v", err)
+	}
+	jinjaRendered, err := os.ReadFile(jinjaOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(jinjaRendered), "worker_processes 12;") || !strings.Contains(string(jinjaRendered), "events {}") {
+		t.Fatalf("unexpected Jinja2 rendered config:\n%s", string(jinjaRendered))
 	}
 }
 
