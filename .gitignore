@@ -1,0 +1,12 @@
+/dist/
+/bin/
+*.exe
+*.test
+*.out
+coverage.txt
+.DS_Store
+.idea/
+tasks/
+.codex/
+.agent/
+.gemini/

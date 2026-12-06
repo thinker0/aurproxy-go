@@ -1,0 +1,94 @@
+{
+  "context": {
+    "client_body_timeout": 15,
+    "client_max_body_size": "10M",
+    "gzip": true,
+    "gzip_types": [
+      "text/plain",
+      "application/json"
+    ],
+    "internal_source_cidr": "10.0.0.0/8",
+    "keepalive_timeout": 30,
+    "real_ip_sources": [
+      "10.0.0.0/8",
+      "172.16.0.0/12"
+    ],
+    "server_names_hash_bucket_size": 128,
+    "server_names_hash_max_size": 1024,
+    "worker_connections": 4096,
+    "worker_processes": 8,
+    "worker_rlimit_nofile": 65536
+  },
+  "nginx_pid_path": "/tmp/custom-nginx.pid",
+  "servers": [
+    {
+      "context": {
+        "default_server": "True",
+        "large_client_header_buffers": "4 16k",
+        "location_blacklist": [
+          "/admin",
+          "/internal"
+        ],
+        "overflow_port": 18099,
+        "proxy_buffer_size": "128k",
+        "proxy_buffers": "32 16k",
+        "proxy_connect_timeout": 10,
+        "proxy_read_timeout": 30,
+        "proxy_send_timeout": 20,
+        "send_timeout": 40,
+        "ssl_certificate": "\"/etc/ssl/custom.crt\"",
+        "ssl_certificate_key": "\"/etc/ssl/custom.key\"",
+        "ssl_ciphers": "HIGH:!aNULL",
+        "ssl_prefer_server_ciphers": "off",
+        "ssl_session_cache": "shared:SSL:10m",
+        "ssl_session_timeout": "5m",
+        "ssl_verify_client": "optional"
+      },
+      "healthcheck_route": "/_health",
+      "hosts": [
+        "secure.example.com"
+      ],
+      "ports": [
+        80,
+        "443:use_ssl"
+      ],
+      "routes": [
+        {
+          "context": {
+            "lb_method": "ip_hash"
+          },
+          "empty_endpoint_status_code": 502,
+          "locations": [
+            "/api",
+            "/v2"
+          ],
+          "route_path": "/upstream",
+          "sources": [
+            {
+              "host": "10.1.0.10",
+              "name": "api-a",
+              "port": 8443,
+              "source_class": "tellapart.aurproxy.source.StaticProxySource"
+            }
+          ],
+          "use_https": true
+        },
+        {
+          "empty_endpoint_status_code": 504,
+          "locations": [
+            "/empty"
+          ],
+          "sources": [
+            {
+              "host": "10.1.0.99",
+              "name": "unstarted-placeholder",
+              "port": 9999,
+              "source_class": "tellapart.aurproxy.source.StaticProxySource"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "stats_port": 18081
+}

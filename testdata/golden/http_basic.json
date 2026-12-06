@@ -1,0 +1,32 @@
+{
+  "context": {},
+  "nginx_pid_path": "/var/run/nginx.pid",
+  "servers": [
+    {
+      "healthcheck_route": "/healthz",
+      "hosts": [
+        "app.example.com",
+        "www.example.com"
+      ],
+      "ports": [
+        8080
+      ],
+      "routes": [
+        {
+          "locations": [
+            "/"
+          ],
+          "sources": [
+            {
+              "host": "10.0.0.1",
+              "name": "web",
+              "port": 9000,
+              "source_class": "tellapart.aurproxy.source.StaticProxySource"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "stats_port": 18080
+}

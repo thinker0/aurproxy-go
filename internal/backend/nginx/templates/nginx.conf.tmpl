@@ -1,0 +1,199 @@
+user www-data;
+worker_processes {{ default .Context.worker_processes 16 }};
+pid {{ default .NginxPIDPath "/var/run/nginx.pid" }};
+daemon off;
+
+events {
+    worker_connections {{ default .Context.worker_connections 2000 }};
+    use epoll;
+    multi_accept on;
+}
+
+worker_rlimit_nofile {{ default .Context.worker_rlimit_nofile 100000 }};
+{{ if .HTTPServers }}
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    sendfile on;
+    tcp_nopush on;
+
+    keepalive_timeout {{ default .Context.keepalive_timeout 65 }};
+    keepalive_requests 100000;
+    reset_timedout_connection on;
+    client_body_timeout {{ default .Context.client_body_timeout 10 }};
+    client_max_body_size {{ default .Context.client_max_body_size "1M" }};
+    send_timeout 2;
+    tcp_nodelay on;
+    server_names_hash_bucket_size {{ default .Context.server_names_hash_bucket_size 64 }};
+    server_names_hash_max_size {{ default .Context.server_names_hash_max_size 512 }};
+
+
+    log_format combined_forwarded_ip '$remote_addr ($http_x_forwarded_for) - '
+                                     '$remote_user [$time_local]  '
+                                     '"$request" $status $body_bytes_sent '
+                                     '"$http_referer" "$http_user_agent" '
+                                     '"$host" $request_time '
+                                     '$upstream_response_time '
+                                     '"$upstream_addr" $msec';
+
+    access_log /dev/stdout combined_forwarded_ip;
+    error_log stderr;
+{{ if isTruish .Context.gzip }}
+    gzip on;
+    gzip_proxied any;
+{{- if .Context.gzip_types }}
+    gzip_types {{ join (strList .Context.gzip_types) " " }};
+{{- end }}
+{{- end }}
+
+    # Strip nginx version from headers & error pages
+    server_tokens off;
+    # Override "Server" header so that server type doesn't leak.
+    more_set_headers 'Server: ';
+
+    # Set up custom error page for all possible error response codes
+    # (Allows elimination of server type information in error pages)
+    # From http://lxr.nginx.org/source/src/http/ngx_http_special_response.c
+    error_page 400 401 402 403 404 405 406 408 409 410 411 412 413 414 415 416 494 495 496 497 500 501 502 503 504 507 /aurproxy_error.html;
+{{ if .StatsPort }}
+    server {
+        listen {{ .StatsPort }};
+        location /aurproxy_error.html {
+            internal;
+            return 502 "Error";
+        }
+        location /aurproxy/status {
+            stub_status on;
+            access_log on;
+{{- if .Context.internal_source_cidr }}
+            allow {{ .Context.internal_source_cidr }};
+{{- end }}
+            allow 127.0.0.1;
+            deny all;
+        }
+    }
+{{- end }}
+{{ range $server := .HTTPServers }}
+{{- if $server.Context.overflow_port }}
+    server {
+        listen {{ $server.Context.overflow_port }} default_server;
+        location /aurproxy_error.html {
+            internal;
+            return 502 "Error";
+        }
+        location / {
+            access_log on;
+            return 502;
+        }
+    }
+{{- end }}
+{{- range $route := $server.Routes }}
+{{- if hasActiveEndpoints $route.Endpoints }}
+    upstream {{ $server.Slug }}{{ $route.Slug }} {
+        {{ default $route.Context.lb_method "least_conn" }};
+        {{- range $ep := $route.Endpoints }}
+        {{ if le $ep.Weight 0 }}#{{ end }}server {{ formatHost $ep.Host }}:{{ $ep.Port }} weight={{ $ep.Weight }}; # {{ $ep.Audit.Render }}
+        {{- end }}
+        keepalive 512;
+    }
+{{- end }}
+{{- end }}
+
+    server {
+{{- range $port := $server.Ports }}
+        listen {{ $port.Port }}{{ if $port.UseSSL }} ssl{{ end }}{{ if isTruish $server.Context.default_server }} default_server{{ end }};
+{{- end }}
+{{- if $server.Hosts }}
+
+        server_name {{ join $server.Hosts " " }};
+{{- end }}
+{{ if $server.UseSSL }}
+        ssl_protocols               {{ default $server.Context.ssl_protocols "TLSv1.2 TLSv1.3" }};
+        ssl_certificate             {{ default $server.Context.ssl_certificate "\"/etc/nginx/server.crt\"" }};
+        ssl_certificate_key         {{ default $server.Context.ssl_certificate_key "\"/etc/nginx/server.key\"" }};
+        ssl_session_cache           {{ default $server.Context.ssl_session_cache "shared:SSL:1m" }};
+        ssl_session_timeout         {{ default $server.Context.ssl_session_timeout "10m" }};
+        ssl_ciphers                 {{ default $server.Context.ssl_ciphers "HIGH:!aNULL:!MD5" }};
+        ssl_prefer_server_ciphers   {{ default $server.Context.ssl_prefer_server_ciphers "on" }};
+        ssl_verify_client           {{ default $server.Context.ssl_verify_client "off" }};
+{{- end }}
+
+        proxy_connect_timeout  {{ default $server.Context.proxy_connect_timeout 60 }};
+        proxy_send_timeout     {{ default $server.Context.proxy_send_timeout 60 }};
+        proxy_read_timeout     {{ default $server.Context.proxy_read_timeout 60 }};
+        send_timeout           {{ default $server.Context.send_timeout 60 }};
+
+        proxy_buffer_size               {{ default $server.Context.proxy_buffer_size "64k" }};
+        proxy_buffers                   {{ default $server.Context.proxy_buffers "16 16k" }};
+        large_client_header_buffers     {{ default $server.Context.large_client_header_buffers "8 32k" }};
+
+        location /aurproxy_error.html {
+            internal;
+            return 502 "Error";
+        }
+{{ if $server.HealthcheckRoute }}
+        location {{ $server.HealthcheckRoute }} {
+          access_log on;
+          return 200;
+        }
+{{- end }}
+{{- range $bl := strList $server.Context.location_blacklist }}
+        location {{ $bl }} {
+          deny all;
+        }
+{{- end }}
+{{ if $.Context.real_ip_sources }}
+        real_ip_header X-Forwarded-For;
+        real_ip_recursive on;
+{{- range $src := strList $.Context.real_ip_sources }}
+        set_real_ip_from {{ $src }};
+{{- end }}
+{{- end }}
+
+        proxy_http_version 1.1;
+        proxy_set_header  Host            $host;
+        proxy_set_header  X-Real-IP       $remote_addr;
+        proxy_set_header  X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header  Connection      "";
+{{- range $route := $server.Routes }}
+{{- range $loc := $route.Locations }}
+        location {{ $loc }} {
+{{- if hasActiveEndpoints $route.Endpoints }}
+            proxy_next_upstream error timeout;
+            proxy_pass {{ $route.Protocol }}{{ $server.Slug }}{{ $route.Slug }}{{ $route.RoutePath }};
+{{- else }}
+            # No endpoints found for {{ $server.Slug }}{{ $route.Slug }}
+            access_log on;
+            return {{ $route.EmptyEndpointStatusCode }};
+{{- end }}
+        }
+{{- end }}
+{{- end }}
+    }
+{{- end }}
+}
+{{ end }}
+{{ if .StreamServers }}
+stream {
+{{- range $server := .StreamServers }}
+{{- if hasActiveStreamEndpoints $server.Streams }}
+    server {
+{{- range $port := $server.Ports }}
+        listen {{ $port.Port }};
+{{- end }}
+        proxy_pass {{ $server.Slug }};
+    }
+
+    upstream {{ $server.Slug }} {
+        least_conn;
+{{- range $stream := $server.Streams }}
+{{- range $ep := $stream.Endpoints }}
+        {{ if le $ep.Weight 0 }}#{{ end }}server {{ formatHost $ep.Host }}:{{ $ep.Port }} weight={{ $ep.Weight }}; # {{ $ep.Audit.Render }}
+{{- end }}
+{{- end }}
+    }
+{{- end }}
+{{- end }}
+}
+{{ end }}

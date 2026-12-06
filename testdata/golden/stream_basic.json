@@ -1,0 +1,23 @@
+{
+  "nginx_pid_path": "/var/run/nginx.pid",
+  "servers": [
+    {
+      "ports": [
+        6379,
+        6380
+      ],
+      "streams": [
+        {
+          "sources": [
+            {
+              "host": "10.2.0.1",
+              "name": "redis",
+              "port": 6379,
+              "source_class": "tellapart.aurproxy.source.StaticProxySource"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
