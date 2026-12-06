@@ -1,0 +1,54 @@
+{{- /* Example Go text/template migrated from Jinja2:
+  Jinja2: worker_processes {{ context.worker_processes }};
+  Go:     worker_processes {{ default .Context.worker_processes 16 }};
+
+  Jinja2: {% if context.enabled %} events {} {% endif %}
+  Go:     {{ if isTruish .Context.enabled }} events {} {{ end }}
+*/ -}}
+worker_processes {{ default .Context.worker_processes 16 }};
+pid {{ default .NginxPIDPath "/var/run/nginx.pid" }};
+daemon off;
+{{ if isTruish .Context.enabled }}
+events {
+    worker_connections {{ default .Context.worker_connections 2000 }};
+}
+{{ end }}
+{{ if .HTTPServers }}
+http {
+{{- range $server := .HTTPServers }}
+{{- range $route := $server.Routes }}
+{{- if hasActiveEndpoints $route.Endpoints }}
+    upstream {{ $server.Slug }}{{ $route.Slug }} {
+        {{- range $ep := $route.Endpoints }}
+        {{ if le $ep.Weight 0 }}#{{ end }}server {{ formatHost $ep.Host }}:{{ $ep.Port }} weight={{ $ep.Weight }};
+        {{- end }}
+    }
+{{- end }}
+{{- end }}
+    server {
+{{- range $port := $server.Ports }}
+        listen {{ $port.Port }}{{ if $port.UseSSL }} ssl{{ end }};
+{{- end }}
+{{- if $server.Hosts }}
+        server_name {{ join $server.Hosts " " }};
+{{- end }}
+{{- range $route := $server.Routes }}
+{{- $oauth2 := oauth2Prefix $route.Context.oauth2 }}
+{{- range $loc := $route.Locations }}
+        location {{ $loc }} {
+{{- if $oauth2 }}
+            auth_request {{ $oauth2 }}/auth;
+            error_page 401 = {{ default $route.Context.oauth2_sign_in_url (printf "%s/sign_in" $oauth2) }};
+{{- end }}
+{{- if hasActiveEndpoints $route.Endpoints }}
+            proxy_pass {{ $route.Protocol }}{{ $server.Slug }}{{ $route.Slug }}{{ $route.RoutePath }};
+{{- else }}
+            return {{ $route.EmptyEndpointStatusCode }};
+{{- end }}
+        }
+{{- end }}
+{{- end }}
+    }
+{{- end }}
+}
+{{ end }}

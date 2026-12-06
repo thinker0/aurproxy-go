@@ -2,6 +2,7 @@ package nginx
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
 	"fmt"
 	"os"
@@ -58,10 +59,17 @@ type StreamView struct {
 	Endpoints []config.ProxyEndpoint
 }
 
+type cachedTemplate struct {
+	tmpl *template.Template
+	hash [sha256.Size]byte
+}
+
 // Renderer compiles, caches, and executes Go text/template Nginx templates.
+// External template files are keyed by content hash so in-place edits are picked up immediately.
 type Renderer struct {
-	mu    sync.RWMutex
-	cache map[string]*template.Template
+	embedded *template.Template
+	mu       sync.RWMutex
+	cache    map[string]cachedTemplate
 }
 
 // NewRenderer creates a new Renderer preloaded with the embedded default template.
@@ -71,11 +79,8 @@ func NewRenderer() (*Renderer, error) {
 		return nil, fmt.Errorf("failed to parse embedded nginx template: %w", err)
 	}
 	return &Renderer{
-		cache: map[string]*template.Template{
-			"":                     tmpl,
-			DefaultTemplatePath:    tmpl,
-			AltDefaultTemplatePath: tmpl,
-		},
+		embedded: tmpl,
+		cache:    make(map[string]cachedTemplate),
 	}, nil
 }
 
@@ -99,17 +104,24 @@ func (r *Renderer) Render(templatePath string, data TemplateData) (string, error
 }
 
 func (r *Renderer) getTemplate(templatePath string) (*template.Template, error) {
-	r.mu.RLock()
-	tmpl, ok := r.cache[templatePath]
-	r.mu.RUnlock()
-	if ok {
-		return tmpl, nil
+	switch templatePath {
+	case "", DefaultTemplatePath, AltDefaultTemplatePath:
+		return r.embedded, nil
 	}
 
 	raw, err := os.ReadFile(templatePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read template %q: %w", templatePath, err)
 	}
+	sum := sha256.Sum256(raw)
+
+	r.mu.RLock()
+	entry, ok := r.cache[templatePath]
+	r.mu.RUnlock()
+	if ok && entry.hash == sum {
+		return entry.tmpl, nil
+	}
+
 	body := string(raw)
 	parsed, err := parseTemplate(templatePath, body)
 	if err != nil {
@@ -119,7 +131,7 @@ func (r *Renderer) getTemplate(templatePath string) (*template.Template, error) 
 		return nil, fmt.Errorf("failed to parse template %q: %w", templatePath, err)
 	}
 	r.mu.Lock()
-	r.cache[templatePath] = parsed
+	r.cache[templatePath] = cachedTemplate{tmpl: parsed, hash: sum}
 	r.mu.Unlock()
 	return parsed, nil
 }
@@ -161,8 +173,9 @@ func templateFuncs() template.FuncMap {
 			}
 			return false
 		},
-		"formatHost": config.FormatNginxHost,
-		"join":       strings.Join,
+		"formatHost":   config.FormatNginxHost,
+		"join":         strings.Join,
+		"oauth2Prefix": normalizeOAuth2Prefix,
 		"strList": func(val any) []string {
 			if val == nil {
 				return nil
@@ -182,6 +195,37 @@ func templateFuncs() template.FuncMap {
 				return nil
 			}
 		},
+	}
+}
+
+func normalizeOAuth2Prefix(val any) string {
+	if val == nil {
+		return ""
+	}
+	switch v := val.(type) {
+	case bool:
+		if v {
+			return "/oauth2"
+		}
+		return ""
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" || strings.EqualFold(s, "false") || s == "0" {
+			return ""
+		}
+		if strings.EqualFold(s, "true") || s == "1" {
+			return "/oauth2"
+		}
+		s = strings.TrimRight(s, "/")
+		if !strings.HasPrefix(s, "/") {
+			s = "/" + s
+		}
+		return s
+	default:
+		if config.IsTruish(v) {
+			return "/oauth2"
+		}
+		return ""
 	}
 }
 

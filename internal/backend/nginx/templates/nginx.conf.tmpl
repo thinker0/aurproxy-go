@@ -159,9 +159,38 @@ http {
         proxy_set_header  X-Real-IP       $remote_addr;
         proxy_set_header  X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header  Connection      "";
+{{- if $server.Context.oauth2_proxy_pass }}
+{{- $srvOAuth2 := default (oauth2Prefix $server.Context.oauth2) "/oauth2" }}
+        location {{ $srvOAuth2 }}/ {
+            proxy_pass       {{ $server.Context.oauth2_proxy_pass }};
+            proxy_set_header Host                    $host;
+            proxy_set_header X-Real-IP               $remote_addr;
+            proxy_set_header X-Scheme                $scheme;
+            proxy_set_header X-Auth-Request-Redirect $request_uri;
+        }
+        location = {{ $srvOAuth2 }}/auth {
+            proxy_pass       {{ $server.Context.oauth2_proxy_pass }};
+            proxy_set_header Host             $host;
+            proxy_set_header X-Real-IP        $remote_addr;
+            proxy_set_header X-Scheme         $scheme;
+            proxy_set_header Content-Length   "";
+            proxy_pass_request_body           off;
+        }
+{{- end }}
 {{- range $route := $server.Routes }}
+{{- $routeOAuth2 := oauth2Prefix $route.Context.oauth2 }}
 {{- range $loc := $route.Locations }}
         location {{ $loc }} {
+{{- if $routeOAuth2 }}
+            auth_request {{ $routeOAuth2 }}/auth;
+            error_page 401 = {{ default $route.Context.oauth2_sign_in_url (printf "%s/sign_in" $routeOAuth2) }};
+            auth_request_set $user   $upstream_http_x_auth_request_user;
+            auth_request_set $email  $upstream_http_x_auth_request_email;
+            proxy_set_header X-User  $user;
+            proxy_set_header X-Email $email;
+            auth_request_set $auth_cookie $upstream_http_set_cookie;
+            add_header Set-Cookie $auth_cookie;
+{{- end }}
 {{- if hasActiveEndpoints $route.Endpoints }}
             proxy_next_upstream error timeout;
             proxy_pass {{ $route.Protocol }}{{ $server.Slug }}{{ $route.Slug }}{{ $route.RoutePath }};

@@ -106,6 +106,63 @@ func TestCLIParityMirrorAndReplaySetup(t *testing.T) {
 	}
 }
 
+func TestCLIOAuth2SetupAndJinja2Diagnostic(t *testing.T) {
+	dir := t.TempDir()
+	outConf := filepath.Join(dir, "generated.conf")
+	cfgPath := filepath.Join(dir, "basic.json")
+	cfgJSON := `{
+		"configuration_file": "` + outConf + `",
+		"servers": [{
+			"hosts": ["app.example.test"],
+			"ports": [8080],
+			"routes": [{
+				"locations": ["/protected/"],
+				"context": {"oauth2": "oauth2"},
+				"sources": [{
+					"source_class": "static",
+					"name": "synthetic",
+					"host": "127.0.0.1",
+					"port": 18080
+				}]
+			}]
+		}]
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := execute([]string{"run", "--setup", "--config", "file://" + cfgPath}, slog.Default()); err != nil {
+		t.Fatalf("run --setup with oauth2 route failed: %v", err)
+	}
+	rendered, err := os.ReadFile(outConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"location /protected/ {",
+		"auth_request /oauth2/auth;",
+		"error_page 401 = /oauth2/sign_in;",
+	} {
+		if !strings.Contains(string(rendered), want) {
+			t.Errorf("missing %q in generated.conf:\n%s", want, string(rendered))
+		}
+	}
+
+	// Passing a legacy Jinja2 template must fail with a clear Jinja2 diagnostic.
+	jinjaPath := filepath.Join(dir, "legacy.template")
+	if err := os.WriteFile(jinjaPath, []byte("worker_processes {{ context.worker_processes }};\n{% if context.enabled %}\nevents {}\n{% endif %}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jinjaCfgPath := filepath.Join(dir, "jinja.json")
+	jinjaCfg := strings.Replace(cfgJSON, `"servers":`, `"template_file": "`+jinjaPath+`", "servers":`, 1)
+	if err := os.WriteFile(jinjaCfgPath, []byte(jinjaCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = execute([]string{"run", "--setup", "--config", "file://" + jinjaCfgPath}, slog.Default())
+	if err == nil || !strings.Contains(err.Error(), "Jinja2") {
+		t.Fatalf("expected Jinja2 diagnostic error, got %v", err)
+	}
+}
+
 func TestRealUpdaterStartWithStaticSourceDoesNotDeadlock(t *testing.T) {
 	dir := t.TempDir()
 	outConf := filepath.Join(dir, "nginx.conf")

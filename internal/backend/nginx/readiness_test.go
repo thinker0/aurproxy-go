@@ -322,3 +322,166 @@ func TestJinja2TemplateGivesClearDiagnostic(t *testing.T) {
 		t.Fatalf("expected clear Jinja2 diagnostic error, got %v", err)
 	}
 }
+
+func TestOAuth2ProtectedRouteRendering(t *testing.T) {
+	cfg := &config.ProxyConfig{
+		Context: map[string]any{},
+		Servers: []config.ServerConfig{{
+			Hosts: []string{"app.example.test"},
+			Ports: []config.Port{{Port: "8080"}},
+			Context: map[string]any{
+				"oauth2_proxy_pass": "http://127.0.0.1:4180",
+			},
+			Routes: []config.RouteConfig{
+				{
+					Locations: []string{"/protected/"},
+					Context:   map[string]any{"oauth2": "oauth2"},
+					Sources:   []map[string]any{{"source_class": "static"}},
+				},
+				{
+					Locations: []string{"/public/"},
+					Context:   map[string]any{},
+					Sources:   []map[string]any{{"source_class": "static"}},
+				},
+			},
+		}},
+	}
+	b, err := NewBackend(cfg, []ServerBinding{{
+		Config: cfg.Servers[0],
+		Slug:   "srv",
+		Routes: []RouteBinding{
+			{
+				Config: cfg.Servers[0].Routes[0],
+				Group: &stubGroup{
+					slug: "prot",
+					endpoints: []config.ProxyEndpoint{{
+						Host:   "127.0.0.1",
+						Port:   18080,
+						Weight: 10000,
+						Audit:  config.AuditItem{Name: "audit", Value: "ok"},
+					}},
+				},
+			},
+			{
+				Config: cfg.Servers[0].Routes[1],
+				Group: &stubGroup{
+					slug: "pub",
+					endpoints: []config.ProxyEndpoint{{
+						Host:   "127.0.0.1",
+						Port:   18081,
+						Weight: 10000,
+						Audit:  config.AuditItem{Name: "audit", Value: "ok"},
+					}},
+				},
+			},
+		},
+	}}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewBackend: %v", err)
+	}
+
+	conf, err := b.Render()
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+
+	for _, want := range []string{
+		"location /oauth2/ {",
+		"location = /oauth2/auth {",
+		"proxy_pass       http://127.0.0.1:4180;",
+		"auth_request /oauth2/auth;",
+		"error_page 401 = /oauth2/sign_in;",
+		"auth_request_set $user   $upstream_http_x_auth_request_user;",
+		"auth_request_set $email  $upstream_http_x_auth_request_email;",
+		"proxy_set_header X-User  $user;",
+		"proxy_set_header X-Email $email;",
+		"add_header Set-Cookie $auth_cookie;",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("missing %q in rendered OAuth2 config:\n%s", want, conf)
+		}
+	}
+
+	// Ensure /public/ block does NOT include auth_request.
+	pubIdx := strings.Index(conf, "location /public/ {")
+	if pubIdx < 0 {
+		t.Fatalf("missing /public/ location in:\n%s", conf)
+	}
+	if strings.Contains(conf[pubIdx:], "auth_request") {
+		t.Fatalf("unprotected /public/ location must not contain auth_request:\n%s", conf[pubIdx:])
+	}
+}
+
+func TestRendererReloadsModifiedExternalTemplateInPlace(t *testing.T) {
+	dir := t.TempDir()
+	tmplPath := filepath.Join(dir, "custom.tmpl")
+	if err := os.WriteFile(tmplPath, []byte("worker_processes {{ default .Context.worker_processes 1 }};\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := NewRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := TemplateData{Context: map[string]any{"worker_processes": 4}}
+
+	first, err := r.Render(tmplPath, data)
+	if err != nil {
+		t.Fatalf("first Render: %v", err)
+	}
+	if first != "worker_processes 4;\n" {
+		t.Fatalf("unexpected first render: %q", first)
+	}
+
+	// Overwrite the exact same file path in place; the SAME Renderer must pick up the change.
+	if err := os.WriteFile(tmplPath, []byte("worker_processes {{ default .Context.worker_processes 1 }}; # v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second, err := r.Render(tmplPath, data)
+	if err != nil {
+		t.Fatalf("second Render: %v", err)
+	}
+	if second != "worker_processes 4; # v2\n" {
+		t.Fatalf("same Renderer returned stale cached template: got %q", second)
+	}
+}
+
+func TestCustomGoTemplateMigrationExample(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "..", "testdata", "examples", "custom.nginx.conf.tmpl")
+	r, err := NewRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.Render(examplePath, TemplateData{
+		Context: map[string]any{
+			"worker_processes": 8,
+			"enabled":          true,
+		},
+		HTTPServers: []ServerView{{
+			Slug:  "srv",
+			Hosts: []string{"app.example.test"},
+			Ports: []config.Port{{Port: "8080"}},
+			Routes: []RouteView{{
+				Slug:      "rt",
+				Locations: []string{"/protected/"},
+				Protocol:  "http://",
+				Context:   map[string]any{"oauth2": "oauth2"},
+				Endpoints: []config.ProxyEndpoint{{Host: "127.0.0.1", Port: 18080, Weight: 10000}},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Render example template: %v", err)
+	}
+	for _, want := range []string{
+		"worker_processes 8;",
+		"events {",
+		"auth_request /oauth2/auth;",
+		"error_page 401 = /oauth2/sign_in;",
+		"proxy_pass http://srvrt;",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in example template output:\n%s", want, out)
+		}
+	}
+}
