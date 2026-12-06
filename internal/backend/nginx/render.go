@@ -110,8 +110,12 @@ func (r *Renderer) getTemplate(templatePath string) (*template.Template, error) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to read template %q: %w", templatePath, err)
 	}
-	parsed, err := parseTemplate(templatePath, string(raw))
+	body := string(raw)
+	parsed, err := parseTemplate(templatePath, body)
 	if err != nil {
+		if looksLikeJinjaTemplate(body) {
+			return nil, fmt.Errorf("failed to parse template %q (appears to be a Jinja2 template; aurproxy-go requires Go text/template syntax or omit template_file to use the built-in template): %w", templatePath, err)
+		}
 		return nil, fmt.Errorf("failed to parse template %q: %w", templatePath, err)
 	}
 	r.mu.Lock()
@@ -179,6 +183,10 @@ func templateFuncs() template.FuncMap {
 			}
 		},
 	}
+}
+
+func looksLikeJinjaTemplate(body string) bool {
+	return strings.Contains(body, "{%") || strings.Contains(body, "{{ context.") || strings.Contains(body, "{{context.")
 }
 
 func isEmptyValue(v any) bool {

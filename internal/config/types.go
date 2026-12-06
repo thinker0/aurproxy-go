@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -149,6 +150,7 @@ type ProxyConfig struct {
 	StatsPort         int            `json:"stats_port"`
 	NginxPIDPath      string         `json:"nginx_pid_path"`
 	ValidateCommand   string         `json:"validate_command"`
+	ReadinessURL      string         `json:"readiness_url"`
 	Context           map[string]any `json:"context"`
 	Servers           []ServerConfig `json:"servers"`
 }
@@ -172,6 +174,7 @@ type RouteConfig struct {
 	EmptyEndpointStatusCode *int             `json:"empty_endpoint_status_code"`
 	UseHTTPS                bool             `json:"use_https"`
 	RoutePath               string           `json:"route_path"`
+	ProxyPassPath           string           `json:"proxy_pass_path"`
 	Context                 map[string]any   `json:"context"`
 }
 
@@ -228,6 +231,12 @@ func ValidateConfig(cfg *ProxyConfig) error {
 	if err := ValidateNginxToken("nginx_pid_path", cfg.NginxPIDPath); err != nil {
 		return err
 	}
+	if cfg.ReadinessURL != "" {
+		u, err := url.Parse(cfg.ReadinessURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("invalid readiness_url %q: must be an http:// or https:// URL with host", cfg.ReadinessURL)
+		}
+	}
 	if cfg.Context == nil {
 		cfg.Context = map[string]any{}
 	}
@@ -270,6 +279,9 @@ func ValidateConfig(cfg *ProxyConfig) error {
 				}
 			}
 			if err := ValidateNginxToken(fmt.Sprintf("server[%d].routes[%d].route_path", i, j), r.RoutePath); err != nil {
+				return err
+			}
+			if err := ValidateNginxToken(fmt.Sprintf("server[%d].routes[%d].proxy_pass_path", i, j), r.ProxyPassPath); err != nil {
 				return err
 			}
 			if r.OverflowThresholdPct != nil && (*r.OverflowThresholdPct < 0 || *r.OverflowThresholdPct > 100) {

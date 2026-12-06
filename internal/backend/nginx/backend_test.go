@@ -218,6 +218,7 @@ func TestAtomicUpdateAndRevertOnReloadFailure(t *testing.T) {
 	}
 
 	// Simulate SIGHUP failure -> must revert to "initial-config" and reschedule.
+	b.validateFn = func(context.Context, string) error { return nil }
 	b.killFn = func(pid int, sig syscall.Signal) error {
 		return syscall.ESRCH
 	}
@@ -286,6 +287,7 @@ func TestFirstWriteReloadFailureStillRetriesSIGHUP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	b.validateFn = func(context.Context, string) error { return nil }
 	b.killFn = func(int, syscall.Signal) error { return syscall.ESRCH }
 	if _, err := b.Update(context.Background(), true); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("expected ESRCH on first write, got %v", err)
@@ -396,5 +398,53 @@ func TestStatsScraper(t *testing.T) {
 		if snap[k] != want {
 			t.Errorf("metric %s = %v, want %v", k, snap[k], want)
 		}
+	}
+}
+
+func TestRestartPIDFileErrors(t *testing.T) {
+	makeBackend := func(pidPath string) *Backend {
+		t.Helper()
+		cfg := &config.ProxyConfig{
+			NginxPIDPath: pidPath,
+			Context:      map[string]any{},
+			Servers: []config.ServerConfig{{
+				Hosts:  []string{"pid.example.com"},
+				Ports:  []config.Port{{Port: "80"}},
+				Routes: []config.RouteConfig{{Locations: []string{"/"}, Sources: []map[string]any{{"source_class": "static"}}}},
+			}},
+		}
+		b, err := NewBackend(cfg, []ServerBinding{{
+			Config: cfg.Servers[0],
+			Slug:   "srv",
+			Routes: []RouteBinding{{Config: cfg.Servers[0].Routes[0], Group: &stubGroup{slug: "rt"}}},
+		}}, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewBackend: %v", err)
+		}
+		return b
+	}
+
+	t.Run("missing pid file", func(t *testing.T) {
+		b := makeBackend(filepath.Join(t.TempDir(), "nonexistent.pid"))
+		if err := b.Restart(); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist, got %v", err)
+		}
+	})
+
+	for _, bad := range []string{"not-a-pid\n", "", "0\n", "1\n", "-42\n"} {
+		t.Run("invalid pid "+strings.TrimSpace(bad), func(t *testing.T) {
+			pidPath := filepath.Join(t.TempDir(), "nginx.pid")
+			if err := os.WriteFile(pidPath, []byte(bad), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			b := makeBackend(pidPath)
+			b.killFn = func(int, syscall.Signal) error {
+				t.Fatalf("killFn must not be called for invalid pid %q", bad)
+				return nil
+			}
+			if err := b.Restart(); err == nil || !strings.Contains(err.Error(), "invalid nginx pid") {
+				t.Fatalf("expected invalid nginx pid error for %q, got %v", bad, err)
+			}
+		})
 	}
 }

@@ -115,6 +115,9 @@ http {
         ssl_session_cache           {{ default $server.Context.ssl_session_cache "shared:SSL:1m" }};
         ssl_session_timeout         {{ default $server.Context.ssl_session_timeout "10m" }};
         ssl_ciphers                 {{ default $server.Context.ssl_ciphers "HIGH:!aNULL:!MD5" }};
+{{- if $server.Context.ssl_ecdh_curve }}
+        ssl_ecdh_curve              {{ $server.Context.ssl_ecdh_curve }};
+{{- end }}
         ssl_prefer_server_ciphers   {{ default $server.Context.ssl_prefer_server_ciphers "on" }};
         ssl_verify_client           {{ default $server.Context.ssl_verify_client "off" }};
 {{- end }}

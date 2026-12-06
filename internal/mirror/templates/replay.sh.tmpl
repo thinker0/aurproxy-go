@@ -1,0 +1,3 @@
+#!/bin/bash
+echo $$ > {{ .PIDPath }}
+exec {{ .GorPath }} -output-http-stats -stats{{ range .Ports }} --input-tcp 0.0.0.0:{{ . }}{{ end }}{{ range .Endpoints }} --output-http "{{ .Host }}:{{ .Port }}|{{ $.MaxQPS }}"{{ end }}

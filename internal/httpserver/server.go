@@ -21,6 +21,7 @@ type Options struct {
 	EnablePprof       bool
 	ShutdownToken     string // Optional Bearer token required for /quitquitquit & /abortabortabort
 	OnShutdownTrigger func() // Called asynchronously after /quitquitquit or /abortabortabort to exit cleanly
+	ExtraRoutes       []func(mux *http.ServeMux)
 	Logger            *slog.Logger
 }
 
@@ -127,6 +128,12 @@ func NewHandler(lc *lifecycle.Manager, m *metrics.Metrics, opts Options) http.Ha
 		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	}
+
+	for _, register := range opts.ExtraRoutes {
+		if register != nil {
+			register(mux)
+		}
 	}
 
 	return mux

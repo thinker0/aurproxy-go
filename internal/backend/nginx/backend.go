@@ -2,10 +2,12 @@ package nginx
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,9 +22,11 @@ import (
 )
 
 const (
-	DefaultConfigDest   = "/etc/aurproxy/nginx/nginx.conf"
-	DefaultNginxPIDPath = "/var/run/nginx.pid"
-	maxPIDFileBytes     = 64
+	DefaultConfigDest      = "/etc/aurproxy/nginx/nginx.conf"
+	DefaultNginxPIDPath    = "/var/run/nginx.pid"
+	DefaultValidateCommand = "nginx -t -c {file}"
+	maxPIDFileBytes        = 64
+	readinessProbeTimeout  = 5 * time.Second
 )
 
 // EndpointGroup abstracts a SourceGroupManager so the Nginx backend stays decoupled.
@@ -61,17 +65,27 @@ type Backend struct {
 	metrics         *metrics.Metrics
 	scraper         *StatsScraper
 	signalUpdateFn  func()
-	logger          *slog.Logger
-	killFn          func(pid int, sig syscall.Signal) error
-	configDest      string
-	templatePath    string
-	nginxPIDPath    string
-	validateCommand string
+	logger           *slog.Logger
+	killFn           func(pid int, sig syscall.Signal) error
+	validateFn       func(ctx context.Context, tmpPath string) error
+	readinessProbeFn func(ctx context.Context) error
+	readinessClient  *http.Client
+	configDest       string
+	templatePath     string
+	nginxPIDPath     string
+	validateCommand  string
+	validateExplicit bool
+	validateDisabled bool
+	readinessURL     string
 
 	startMu          sync.Mutex
 	started          bool
 	updateMu         sync.Mutex
 	lastReloadFailed bool
+
+	healthMu       sync.RWMutex
+	initialApplied bool
+	lastApplyErr   error
 }
 
 // NewBackend creates a new Nginx Backend and eagerly validates the template file.
@@ -104,20 +118,42 @@ func NewBackend(
 	if cfg.StatsPort > 0 && m != nil {
 		scraper = NewStatsScraper(cfg.StatsPort, m, logger)
 	}
-	return &Backend{
-		cfg:             cfg,
-		servers:         servers,
-		renderer:        renderer,
-		metrics:         m,
-		scraper:         scraper,
-		signalUpdateFn:  signalUpdateFn,
-		logger:          logger,
-		killFn:          syscall.Kill,
-		configDest:      configDest,
-		templatePath:    cfg.TemplateFile,
-		nginxPIDPath:    nginxPIDPath,
-		validateCommand: cfg.ValidateCommand,
-	}, nil
+	rawValidate := strings.TrimSpace(cfg.ValidateCommand)
+	validateDisabled := isValidateDisabled(rawValidate)
+	validateExplicit := rawValidate != "" && !validateDisabled
+	validateCmd := rawValidate
+	if !validateDisabled && !validateExplicit {
+		validateCmd = defaultValidateCommand(exec.LookPath)
+	}
+
+	b := &Backend{
+		cfg:              cfg,
+		servers:          servers,
+		renderer:         renderer,
+		metrics:          m,
+		scraper:          scraper,
+		signalUpdateFn:   signalUpdateFn,
+		logger:           logger,
+		killFn:           syscall.Kill,
+		configDest:       configDest,
+		templatePath:     cfg.TemplateFile,
+		nginxPIDPath:     nginxPIDPath,
+		validateCommand:  validateCmd,
+		validateExplicit: validateExplicit,
+		validateDisabled: validateDisabled,
+		readinessURL:     strings.TrimSpace(cfg.ReadinessURL),
+	}
+	b.validateFn = b.runValidate
+	if b.readinessURL != "" {
+		b.readinessClient = &http.Client{
+			Timeout: readinessProbeTimeout,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			},
+		}
+		b.readinessProbeFn = b.runReadinessProbe
+	}
+	return b, nil
 }
 
 // StartDiscovery starts all underlying source groups, rolling back cleanly on partial failure
@@ -226,11 +262,18 @@ func (b *Backend) buildTemplateData() (TemplateData, error) {
 				if rctx == nil {
 					rctx = map[string]any{}
 				}
+				routePath := rb.Config.RoutePath
+				if routePath == "" {
+					routePath = rb.Config.ProxyPassPath
+				}
+				if routePath == "" {
+					routePath = config.ToString(rctx["proxy_pass_path"])
+				}
 				sv.Routes = append(sv.Routes, RouteView{
 					Slug:                    rb.Group.Slug(),
 					Locations:               rb.Config.Locations,
 					Protocol:                protocol,
-					RoutePath:               rb.Config.RoutePath,
+					RoutePath:               routePath,
 					EmptyEndpointStatusCode: emptyCode,
 					Context:                 rctx,
 					Endpoints:               rb.Group.Endpoints(),
@@ -261,18 +304,20 @@ func (b *Backend) Update(ctx context.Context, restartProxy bool) (bool, error) {
 	rendered, err := b.Render()
 	if err != nil {
 		b.recordUpdateFailure("render_error")
+		b.setApplyError(err)
 		if b.signalUpdateFn != nil {
 			b.signalUpdateFn()
 		}
 		return true, err
 	}
 
-	if !b.shouldUpdateConfig(rendered) && !b.lastReloadFailed {
+	if !b.shouldUpdateConfig(rendered) && !b.lastReloadFailed && (!restartProxy || b.isInitialApplied()) {
 		b.logger.Debug("no nginx configuration update required")
 		return false, nil
 	}
 
 	if err := b.applyConfig(ctx, rendered, restartProxy); err != nil {
+		b.setApplyError(err)
 		if b.signalUpdateFn != nil {
 			b.logger.Info("failed to update nginx config; rescheduling")
 			b.signalUpdateFn()
@@ -280,6 +325,42 @@ func (b *Backend) Update(ctx context.Context, restartProxy bool) (bool, error) {
 		return true, err
 	}
 	return true, nil
+}
+
+// CheckHealth reports whether the initial Nginx configuration has been successfully
+// validated and applied. Once ready, subsequent candidate rejections before swap
+// preserve the active configuration and do not mark the running instance unhealthy.
+func (b *Backend) CheckHealth(_ context.Context) (bool, string) {
+	b.healthMu.RLock()
+	applied := b.initialApplied
+	lastErr := b.lastApplyErr
+	b.healthMu.RUnlock()
+	if !applied {
+		if lastErr != nil {
+			return false, fmt.Sprintf("nginx initial configuration not applied: %v", lastErr)
+		}
+		return false, "nginx initial configuration not yet applied"
+	}
+	return true, "OK"
+}
+
+func (b *Backend) isInitialApplied() bool {
+	b.healthMu.RLock()
+	defer b.healthMu.RUnlock()
+	return b.initialApplied
+}
+
+func (b *Backend) markApplied() {
+	b.healthMu.Lock()
+	b.initialApplied = true
+	b.lastApplyErr = nil
+	b.healthMu.Unlock()
+}
+
+func (b *Backend) setApplyError(err error) {
+	b.healthMu.Lock()
+	b.lastApplyErr = err
+	b.healthMu.Unlock()
 }
 
 func (b *Backend) shouldUpdateConfig(newContent string) bool {
@@ -309,9 +390,12 @@ func (b *Backend) applyConfig(ctx context.Context, newContent string, restartPro
 		}
 	}()
 
-	// Optional pre-swap validation (restricted to nginx binary).
-	if b.validateCommand != "" {
-		if err := b.runValidate(ctx, tmpPath); err != nil {
+	// Pre-swap validation:
+	// - Always runs when validate_command is explicitly configured.
+	// - Runs by default (nginx -t -c {file}) on live reloads unless disabled via "off"/"none"/"false".
+	shouldValidate := !b.validateDisabled && b.validateFn != nil && (b.validateExplicit || restartProxy)
+	if shouldValidate {
+		if err := b.validateFn(ctx, tmpPath); err != nil {
 			b.recordUpdateFailure("validate_error")
 			return fmt.Errorf("nginx config validation failed: %w", err)
 		}
@@ -347,7 +431,15 @@ func (b *Backend) applyConfig(ctx context.Context, newContent string, restartPro
 			}
 			return err
 		}
+		if b.readinessProbeFn != nil {
+			if err := b.readinessProbeFn(ctx); err != nil {
+				b.lastReloadFailed = true
+				b.recordUpdateFailure("readiness_probe_error")
+				return fmt.Errorf("nginx readiness probe failed: %w", err)
+			}
+		}
 		b.lastReloadFailed = false
+		b.markApplied()
 		if b.metrics != nil {
 			b.metrics.UpdateSucceeded.Inc()
 		}
@@ -381,6 +473,50 @@ func writeTempFile(dir, pattern string, content []byte, perm os.FileMode) (strin
 		return "", fmt.Errorf("failed to close temp file: %w", err)
 	}
 	return tmpPath, nil
+}
+
+func isValidateDisabled(cmd string) bool {
+	switch strings.ToLower(strings.TrimSpace(cmd)) {
+	case "off", "none", "false", "disabled":
+		return true
+	default:
+		return false
+	}
+}
+
+func defaultValidateCommand(lookPath func(string) (string, error)) string {
+	if lookPath != nil {
+		if p, err := lookPath("nginx"); err == nil && p != "" {
+			return fmt.Sprintf("%q -t -c {file}", p)
+		}
+	}
+	for _, candidate := range []string{"/usr/sbin/nginx", "/usr/local/sbin/nginx", "/usr/bin/nginx"} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return fmt.Sprintf("%q -t -c {file}", candidate)
+		}
+	}
+	return DefaultValidateCommand
+}
+
+func (b *Backend) runReadinessProbe(ctx context.Context) error {
+	probeCtx, cancel := context.WithTimeout(ctx, readinessProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, b.readinessURL, nil)
+	if err != nil {
+		return fmt.Errorf("invalid readiness probe request: %w", err)
+	}
+	resp, err := b.readinessClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("readiness probe %s returned HTTP %d", b.readinessURL, resp.StatusCode)
+	}
+	return nil
 }
 
 func (b *Backend) runValidate(ctx context.Context, tmpPath string) error {

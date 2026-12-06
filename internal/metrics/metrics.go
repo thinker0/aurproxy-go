@@ -55,6 +55,16 @@ type Metrics struct {
 	Unhealthy           *prometheus.CounterVec
 	UpdatedHealthStatus prometheus.Counter
 	RunningCallback     *prometheus.CounterVec
+
+	// Traffic mirroring (gor)
+	MirrorUpdateAttempted     prometheus.Counter
+	MirrorUpdateSucceeded     prometheus.Counter
+	MirrorUpdateFailed        prometheus.Counter
+	MirrorUpdateSkipped       prometheus.Counter
+	MirrorFallbackCommandUsed prometheus.Counter
+	MirrorKillAttempted       prometheus.Counter
+	MirrorKillSucceeded       prometheus.Counter
+	MirrorKillFailed          prometheus.Counter
 }
 
 // New creates a Metrics collection bound to a fresh prometheus.Registry.
@@ -255,6 +265,55 @@ func NewWithLabels(host, env, domain string, omitZero bool) *Metrics {
 			Help:        "Total running_callback (count)",
 			ConstLabels: constLabels,
 		}, []string{"type"}),
+
+		MirrorUpdateAttempted: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace:   "aurproxy",
+			Name:        "mirror_update_attempted_total",
+			Help:        "Total mirror update attempts (count)",
+			ConstLabels: constLabels,
+		}),
+		MirrorUpdateSucceeded: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace:   "aurproxy",
+			Name:        "mirror_update_succeeded_total",
+			Help:        "Total mirror update successes (count)",
+			ConstLabels: constLabels,
+		}),
+		MirrorUpdateFailed: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace:   "aurproxy",
+			Name:        "mirror_update_failed_total",
+			Help:        "Total mirror update failures (count)",
+			ConstLabels: constLabels,
+		}),
+		MirrorUpdateSkipped: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace:   "aurproxy",
+			Name:        "mirror_update_skipped_total",
+			Help:        "Total mirror update skips because no update was needed (count)",
+			ConstLabels: constLabels,
+		}),
+		MirrorFallbackCommandUsed: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace:   "aurproxy",
+			Name:        "mirror_fallback_command_used_total",
+			Help:        "Total fallback mirror command generations (count)",
+			ConstLabels: constLabels,
+		}),
+		MirrorKillAttempted: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace:   "aurproxy",
+			Name:        "mirror_kill_attempted_total",
+			Help:        "Total attempts to kill running mirror process (count)",
+			ConstLabels: constLabels,
+		}),
+		MirrorKillSucceeded: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace:   "aurproxy",
+			Name:        "mirror_kill_succeeded_total",
+			Help:        "Total successful mirror process kills (count)",
+			ConstLabels: constLabels,
+		}),
+		MirrorKillFailed: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace:   "aurproxy",
+			Name:        "mirror_kill_failed_total",
+			Help:        "Total failed mirror process kills (count)",
+			ConstLabels: constLabels,
+		}),
 	}
 
 	reg.MustRegister(
@@ -285,6 +344,14 @@ func NewWithLabels(host, env, domain string, omitZero bool) *Metrics {
 		m.Unhealthy,
 		m.UpdatedHealthStatus,
 		m.RunningCallback,
+		m.MirrorUpdateAttempted,
+		m.MirrorUpdateSucceeded,
+		m.MirrorUpdateFailed,
+		m.MirrorUpdateSkipped,
+		m.MirrorFallbackCommandUsed,
+		m.MirrorKillAttempted,
+		m.MirrorKillSucceeded,
+		m.MirrorKillFailed,
 	)
 
 	// Register process & Go runtime collectors under aurproxy_ prefix with host/env/domain labels

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log/slog"
+	"net/http"
 
 	"github.com/thinker0/aurproxy-go/internal/backend/nginx"
 	"github.com/thinker0/aurproxy-go/internal/config"
@@ -17,8 +18,16 @@ func buildNginxBackend(
 	m *metrics.Metrics,
 	signalUpdate func(),
 	logger *slog.Logger,
-) (*nginx.Backend, error) {
+) (*nginx.Backend, []func(mux *http.ServeMux), error) {
 	servers := make([]nginx.ServerBinding, 0, len(cfg.Servers))
+	var extraRoutes []func(mux *http.ServeMux)
+	collectRoutes := func(srcs []source.Source) {
+		for _, src := range srcs {
+			if rr, ok := src.(source.RouteRegistrar); ok {
+				extraRoutes = append(extraRoutes, rr.RegisterRoutes)
+			}
+		}
+	}
 	for i, srv := range cfg.Servers {
 		useSSL := false
 		for _, p := range srv.Ports {
@@ -35,15 +44,17 @@ func buildNginxBackend(
 		for j, rc := range srv.Routes {
 			primary, err := buildSources(rc.Sources, pool, m, signalUpdate, logger)
 			if err != nil {
-				return nil, fmt.Errorf("server[%d].routes[%d].sources: %w", i, j, err)
+				return nil, nil, fmt.Errorf("server[%d].routes[%d].sources: %w", i, j, err)
 			}
 			overflow, err := buildSources(rc.OverflowSources, pool, m, signalUpdate, logger)
 			if err != nil {
-				return nil, fmt.Errorf("server[%d].routes[%d].overflow_sources: %w", i, j, err)
+				return nil, nil, fmt.Errorf("server[%d].routes[%d].overflow_sources: %w", i, j, err)
 			}
+			collectRoutes(primary)
+			collectRoutes(overflow)
 			gm, err := source.NewGroupManager(primary, overflow, rc.OverflowThresholdPct, signalUpdate, logger)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			sb.Routes = append(sb.Routes, nginx.RouteBinding{
 				Config: rc,
@@ -54,15 +65,17 @@ func buildNginxBackend(
 		for j, stc := range srv.Streams {
 			primary, err := buildSources(stc.Sources, pool, m, signalUpdate, logger)
 			if err != nil {
-				return nil, fmt.Errorf("server[%d].streams[%d].sources: %w", i, j, err)
+				return nil, nil, fmt.Errorf("server[%d].streams[%d].sources: %w", i, j, err)
 			}
 			overflow, err := buildSources(stc.OverflowSources, pool, m, signalUpdate, logger)
 			if err != nil {
-				return nil, fmt.Errorf("server[%d].streams[%d].overflow_sources: %w", i, j, err)
+				return nil, nil, fmt.Errorf("server[%d].streams[%d].overflow_sources: %w", i, j, err)
 			}
+			collectRoutes(primary)
+			collectRoutes(overflow)
 			gm, err := source.NewGroupManager(primary, overflow, stc.OverflowThresholdPct, signalUpdate, logger)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			sb.Streams = append(sb.Streams, nginx.StreamBinding{Group: gm})
 		}
@@ -70,7 +83,11 @@ func buildNginxBackend(
 		servers = append(servers, sb)
 	}
 
-	return nginx.NewBackend(cfg, servers, m, signalUpdate, logger)
+	b, err := nginx.NewBackend(cfg, servers, m, signalUpdate, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, extraRoutes, nil
 }
 
 func buildSources(

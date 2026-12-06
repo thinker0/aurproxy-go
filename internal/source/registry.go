@@ -62,6 +62,8 @@ func BuildSource(
 		return NewStaticSource(raw, signalUpdate, factories, logger)
 	case "staticlistproxysource", "static_list":
 		return NewStaticListSource(raw, signalUpdate, factories, logger)
+	case "apisource", "apiproxysource", "api":
+		return NewAPISource(raw, pool, m, signalUpdate, factories, logger)
 	default:
 		return nil, fmt.Errorf("unsupported source_class %q", className)
 	}

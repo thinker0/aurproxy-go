@@ -72,10 +72,37 @@ func TestLegacyUnsupportedFlagsFailFast(t *testing.T) {
 	_, err := parseRunFlags([]string{
 		"--management-port=8080",
 		"--config={}",
-		"--mirror-source={}",
+		"--sentry-dsn=https://example@sentry.io/1",
 	})
-	if err == nil || !strings.Contains(err.Error(), "mirror-source") {
-		t.Fatalf("expected fail-fast error for --mirror-source, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "sentry-dsn") {
+		t.Fatalf("expected fail-fast error for --sentry-dsn, got %v", err)
+	}
+}
+
+func TestCLIParityMirrorAndReplaySetup(t *testing.T) {
+	dir := t.TempDir()
+	replayCmdPath := filepath.Join(dir, "replay.sh")
+	pidPath := filepath.Join(dir, "replay.pid")
+	srcJSON := `{"source_class":"tellapart.aurproxy.source.StaticProxySource","name":"dst","host":"10.9.0.2","port":8080}`
+
+	if err := execute([]string{
+		"run_replay",
+		"--management_port=19001",
+		"--replay_port=28020",
+		"--replay_source=" + srcJSON,
+		"--replay_max_qps=50",
+		"--replay_pid_path=" + pidPath,
+		"--replay_command_path=" + replayCmdPath,
+		"--setup",
+	}, slog.Default()); err != nil {
+		t.Fatalf("execute(run_replay --setup) failed: %v", err)
+	}
+	raw, err := os.ReadFile(replayCmdPath)
+	if err != nil {
+		t.Fatalf("read replay script: %v", err)
+	}
+	if !strings.Contains(string(raw), `--input-tcp 0.0.0.0:28020 --output-http "10.9.0.2:8080|50"`) {
+		t.Fatalf("unexpected replay script:\n%s", string(raw))
 	}
 }
 
@@ -108,7 +135,7 @@ func TestRealUpdaterStartWithStaticSourceDoesNotDeadlock(t *testing.T) {
 			updater.SignalUpdate()
 		}
 	}
-	backend, err := buildNginxBackend(cfg, nil, nil, signalUpdate, slog.Default())
+	backend, _, err := buildNginxBackend(cfg, nil, nil, signalUpdate, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

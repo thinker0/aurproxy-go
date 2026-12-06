@@ -130,6 +130,9 @@ func (u *Updater) Stop() {
 
 func (u *Updater) updateLoop(ctx context.Context) {
 	defer u.wg.Done()
+	// Attempt initial apply immediately on startup instead of waiting a full updatePeriod.
+	u.tryUpdate(ctx)
+
 	ticker := time.NewTicker(u.updatePeriod)
 	defer ticker.Stop()
 
